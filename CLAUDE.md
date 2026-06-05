@@ -44,6 +44,18 @@ changed, deleting the socket so the next client respawns it. Consequences:
   file or just trigger a render. To kill manually:
   `rm ~/.claude/sockets/status/*` and/or `pkill -f 'uv run.*statusline'`.
 
+### Apoptosis (idle timeout)
+
+`serve()` sets `listener.settimeout(IDLE_TIMEOUT)` (default `3 * 3600` s) before
+the accept loop, so `accept()` raises `socket.timeout` after a whole window with
+no request — meaning the session is gone — and the daemon retires. Both retire
+paths (script changed, idle timeout) funnel through `_retire()`, which unlinks
+the socket and `os._exit(0)`s; the next live client respawns a fresh daemon.
+Note `socket.timeout` is an `OSError` subclass, so it's caught **before** the
+generic `except OSError: continue` in the loop. The timeout is per-`accept()`,
+so it measures idle time since the last request completed — there's no separate
+last-activity bookkeeping.
+
 ## Rendering model — conventions to preserve
 
 - Everything is built as `(plain, styled)` pairs. **Measure with `plain`**

@@ -36,6 +36,10 @@ class BackgroundAgent(object):
     RESERVE = 4   # Claude pads the row ~2 columns each side and truncates a
                   # line that fills the full COLUMNS; stay clear of that margin.
 
+    IDLE_TIMEOUT = 3 * 3600   # apoptosis: exit after this many idle seconds
+                              # (no request) so a dead/long-gone session leaves
+                              # no lingering daemon. A live client respawns one.
+
     # Context-fill color by used %: (upper-bound, blessed style attr); first
     # band whose bound the pct is under wins. Downshifted from the default so
     # red ('redline') begins at 65 and white-on-red takes over at 75.
@@ -758,9 +762,16 @@ class BackgroundAgent(object):
         # we retire (below) so the next invocation respawns us with new code.
         born = os.stat(SCRIPT).st_mtime
 
+        # Apoptosis: accept() blocks at most IDLE_TIMEOUT, so a session that has
+        # gone away (no renders) lets us exit instead of lingering forever. A
+        # still-live client just respawns a fresh daemon on its next render.
+        listener.settimeout(self.IDLE_TIMEOUT)
+
         while True:
             try:
                 conn, _ = listener.accept()
+            except socket.timeout:
+                self._retire()        # idle too long -> exit, drop the socket
             except OSError:
                 continue
             try:
@@ -785,13 +796,19 @@ class BackgroundAgent(object):
             # script has since changed, retire now (next render respawns us).
             try:
                 if os.stat(SCRIPT).st_mtime != born:
-                    try:
-                        os.unlink(self.socket)
-                    except FileNotFoundError:
-                        pass
-                    os._exit(0)
+                    self._retire()
             except OSError:
                 pass
+
+    def _retire(self):
+        # Delete the socket and exit so the next client respawns a fresh daemon
+        # (with current code). Shared by the script-changed and idle-timeout
+        # paths in serve().
+        try:
+            os.unlink(self.socket)
+        except FileNotFoundError:
+            pass
+        os._exit(0)
 
     def ensure_daemon(self):
         # Create the listening socket, then fork the daemon. Binding+listening

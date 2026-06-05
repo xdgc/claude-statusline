@@ -57,6 +57,10 @@ long-lived **daemon** over a per-session Unix socket
   respawns it with the new code — so editing the script "just works" with no
   manual restart. (`__file__` is resolved with `realpath`, so this holds even
   when the installed path is a symlink — see Installation.)
+- **Apoptosis:** the daemon's `accept()` blocks at most `IDLE_TIMEOUT` (default
+  3 hours). If a whole window passes with no render — the session was closed or
+  abandoned — it deletes its socket and exits rather than lingering. A session
+  that's still alive simply respawns a fresh daemon on its next render.
 
 ### VCS cost gating
 
