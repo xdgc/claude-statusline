@@ -43,9 +43,9 @@ class BackgroundAgent(object):
     # Context-fill color by used %: (upper-bound, blessed style attr); first
     # band whose bound the pct is under wins. Downshifted from the default so
     # red ('redline') begins at 65 and white-on-red takes over at 75.
-    CTX_GRADIENT = [(30, 'cyan'), (50, 'green'), (65, 'yellow'),
-                    (75, 'bold_red'), (100, 'white_on_red')]
-    CTX_REDLINE = 65      # at/above this, line 4 shows 'compaction recommended'
+    CTX_GRADIENT = [(5, 'cyan'), (10, 'green'), (15, 'yellow'),
+                    (20, 'bold_red'), (25, 'white_on_red')]
+    CTX_REDLINE = 20      # at/above this, line 4 shows 'compaction recommended'
 
     def event(self, event):
         # The client ships its live environment (COLUMNS/LINES/TERM/...) because
@@ -701,7 +701,10 @@ class BackgroundAgent(object):
             msg_p = 'compaction recommended'
             msg_s = self._pct_color(t, pct)(msg_p)
 
-        return self._justify([(msg_p, msg_s), (rate_p, rate_s)], width)
+        return self._justify((
+            (rate_p, rate_s),
+            (msg_p, msg_s),
+        ), width)
 
     def _rl_window(self, seg, t, dim, label, w, hwidth=2):
         seg(f'{label}: ', dim)
