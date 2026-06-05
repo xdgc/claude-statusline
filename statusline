@@ -1,0 +1,819 @@
+#!/usr/bin/env -S uv run --script
+# vim: ts=4 et
+# /// script
+# dependencies = [
+#     'psutil',
+#     'blessed',
+# ]
+# ///
+
+import os
+import sys
+import json
+import time
+import socket
+import threading
+import psutil
+
+home = os.environ['HOME']
+SCRIPT = os.path.realpath(__file__)
+
+class BackgroundAgent(object):
+    def __init__(self):
+        self.session = os.environ.get('CLAUDE_CODE_SESSION_ID', 'none')
+        self.socket = f'{home}/.claude/sockets/status/{self.session}'
+        self._vcs = {}            # repo root -> refresh entry; see vcs_line()
+        self._vcs_pending = set()  # roots with a background refresh in flight
+        self._vcs_lock = threading.Lock()
+
+    def debugsave(self, event):
+        with open('/tmp/claude-statusline.json', 'w') as fp:
+            shown = {k: v for k, v in event.items() if k != 'env'}
+            fp.write(json.dumps(shown, indent=2))
+            print('', file=fp)
+            for var in sorted(os.environ.keys()):
+                print(f'{var} = {os.environ[var]}', file=fp)
+
+    RESERVE = 4   # Claude pads the row ~2 columns each side and truncates a
+                  # line that fills the full COLUMNS; stay clear of that margin.
+
+    # Context-fill color by used %: (upper-bound, blessed style attr); first
+    # band whose bound the pct is under wins. Downshifted from the default so
+    # red ('redline') begins at 65 and white-on-red takes over at 75.
+    CTX_GRADIENT = [(30, 'cyan'), (50, 'green'), (65, 'yellow'),
+                    (75, 'bold_red'), (100, 'white_on_red')]
+    CTX_REDLINE = 65      # at/above this, line 4 shows 'compaction recommended'
+
+    def event(self, event):
+        # The client ships its live environment (COLUMNS/LINES/TERM/...) because
+        # the daemon's own is frozen at startup; adopt it before rendering.
+        self.adopt_env(event)
+        self.debugsave(event)
+        name = event.get('session_name') or self.shortid(event.get('session_id'))
+        cwd = (event.get('workspace') or {}).get('current_dir') \
+            or event.get('cwd') or ''
+        width = max(0, self.envint('COLUMNS', 80) - self.RESERVE)
+        lines = [
+            self.line1(name, cwd, width),
+            self.model_line(event, width),
+            self.vcs_line(cwd, width),
+            self.usage_line(event, width),
+        ]
+        return '\n'.join(lines)
+
+    def shortid(self, sid):
+        # No custom session name (--name / /rename): fall back to a short
+        # slice of the UUID rather than showing all 36 characters.
+        return (sid or '?')[:8]
+
+    def line1(self, name, path, width):
+        # Session name (bold yellow) flush-left; cwd path flush-right (dirname
+        # cyan, basename white), justified across the width. Path is fit to
+        # leave at least a 3-space gap.
+        t = self.terminal()
+        avail = width - len(name) - 3
+        if avail <= 0:
+            return t.bold_yellow(name)
+        fitted = self.fit(path, avail)
+        head, sep, base = fitted.rpartition('/')
+        styled_path = (t.cyan(head + sep) if head or sep else '') + t.underline_bold_white(base)
+        return self._justify([(name, t.bold_yellow(name)),
+                              (fitted, styled_path)], width)
+
+    def terminal(self):
+        # blessed Terminal, lazily imported and cached by TERM. force_styling
+        # is required because the daemon isn't attached to a tty (its output
+        # travels back to Claude Code over a socket); the kind comes from the
+        # client's adopted $TERM (see adopt_env).
+        kind = os.environ.get('TERM', '')
+        if getattr(self, '_term_kind', None) != kind:
+            from blessed import Terminal
+            self._term = Terminal(kind=kind or None, force_styling=True)
+            self._term_kind = kind
+        return self._term
+
+    def fit(self, text, width):
+        '''Fit a path into `width` columns, always preferring the full
+        basename: truncate the dirname (marking the cut with an ellipsis), and
+        only chop the basename itself as a last resort. Reusable for any
+        "show a path in fixed space" need.'''
+        if width <= 0:
+            return ''
+        if len(text) <= width:
+            return text
+        head, sep, base = text.rpartition('/')
+        tail = sep + base                 # '/basename' (or 'base' if no slash)
+        keep = width - len(tail) - 1      # room for the dirname + the ellipsis
+        if keep >= 0:
+            return head[:keep] + '…' + tail
+        # No room for the dirname; keep the whole basename if it fits, with a
+        # leading ellipsis only if there's room to mark the truncation.
+        if len(base) <= width:
+            return ('…' + base)[-width:]
+        if width == 1:
+            return '…'
+        return '…' + base[-(width - 1):]  # basename itself overflows: show its tail
+
+    def _justify(self, groups, width):
+        # groups: list of (plain, styled). Distribute slack so the first group
+        # is flush-left and the last flush-right (like text justification).
+        # One group -> left-aligned. Falls back to a plain truncation if the
+        # content can't fit even with single-space gaps.
+        if not groups:
+            return ''
+        plains = [g[0] for g in groups]
+        styles = [g[1] for g in groups]
+        if len(groups) == 1:
+            return styles[0] if len(plains[0]) <= width else plains[0][:max(0, width)]
+        total = sum(len(p) for p in plains)
+        gaps = len(groups) - 1
+        if total + gaps > width:
+            return ' '.join(plains)[:max(0, width)]
+        base, extra = divmod(width - total, gaps)
+        out = styles[0]
+        for i in range(1, len(groups)):
+            out += ' ' * (base + (1 if i <= extra else 0)) + styles[i]
+        return out
+
+    # -- version control -----------------------------------------------------
+
+    # Querying git/hg is expensive, so we gate it behind a cheaper fingerprint:
+    # metadata mtimes (HEAD/index/refs...; hg dirstate) PLUS the max mtime of
+    # every working-tree entry -- files and dirs, skipping .git/.hg and pruning
+    # nested repos (submodules). File mtimes catch in-place content edits;
+    # dir mtimes catch add/remove/rename, so the walk sees any working-tree
+    # change. The git/hg subprocess runs only when the fingerprint changes. The
+    # inline/background decision is based on the *walk* time (the per-render
+    # cost): if it exceeds VCS_BUDGET the repo flips to 'background' mode,
+    # where later renders return the last result instantly and a worker thread
+    # refreshes, landing the new value a frame later. The git/hg query runs
+    # inline when triggered -- it only fires on a change, so an occasional
+    # blocking render is invisible. Formatting/fit is cheap and runs every
+    # render (resizes reflow). Trees past VCS_ENTRY_CAP entries drop the walk
+    # (metadata-only detection).
+
+    VCS_BUDGET = 0.04        # working-tree walk slower than this (s) -> background
+    VCS_BG_INTERVAL = 1.5    # min seconds between background refreshes
+    VCS_ENTRY_CAP = 20000    # abandon the walk past this many entries (files+dirs)
+
+    def vcs_line(self, cwd, width):
+        repo = self.find_repo(cwd)
+        if not repo:
+            if width <= 0:
+                return ''
+            return self.terminal().bright_black(
+                ('[no repository ' + '…' * width)[:width-1] + ']')
+        kind, root, metadir = repo
+        with self._vcs_lock:
+            entry = self._vcs.get(root)
+        if entry is None or entry['mode'] == 'inline':
+            entry = self._vcs_refresh(kind, root, metadir, entry)
+            with self._vcs_lock:
+                self._vcs[root] = entry
+        else:
+            self._vcs_kick(kind, root, metadir, entry)   # serve cached, async
+        info = entry['info']
+        return self.vcs_format(kind, info, width) if info else None
+
+    def _vcs_refresh(self, kind, root, metadir, prev):
+        # Recompute the fingerprint and, only if it changed, re-query git/hg.
+        # Mode is decided by the *walk* time (paid every render); the git/hg
+        # query is occasional and fine inline. A walk past VCS_ENTRY_CAP entries
+        # drops the walk for that repo (metadata-only).
+        fp = self._meta_fp(kind, metadir)
+        nowalk = bool(prev and prev.get('nowalk'))
+        mode = 'inline'
+        if not nowalk:
+            t0 = time.perf_counter()
+            wt, capped = self._worktree_mtime(root)
+            walk_s = time.perf_counter() - t0
+            fp += (wt,)
+            if capped:
+                nowalk = True
+            elif walk_s > self.VCS_BUDGET:
+                mode = 'background'
+        if prev and prev['fp'] == fp and prev.get('nowalk') == nowalk:
+            info = prev['info']
+        else:
+            info = self.git_info(root, metadir) if kind == 'git' \
+                else self.hg_info(root, metadir)
+        return {'fp': fp, 'info': info, 'nowalk': nowalk,
+                'ts': time.monotonic(), 'mode': mode}
+
+    def _vcs_kick(self, kind, root, metadir, entry):
+        # Background mode: refresh in a worker (rate-limited) so the render
+        # never blocks; the new value lands on a later frame.
+        now = time.monotonic()
+        with self._vcs_lock:
+            if root in self._vcs_pending or \
+                    now - entry.get('ts', 0) < self.VCS_BG_INTERVAL:
+                return
+            self._vcs_pending.add(root)
+
+        def work():
+            try:
+                with self._vcs_lock:
+                    prev = self._vcs.get(root)
+                fresh = self._vcs_refresh(kind, root, metadir, prev)
+                with self._vcs_lock:
+                    self._vcs[root] = fresh
+            finally:
+                with self._vcs_lock:
+                    self._vcs_pending.discard(root)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def find_repo(self, cwd):
+        # Walk up from cwd looking for a .git or .hg marker.
+        d = os.path.abspath(cwd or '.')
+        while True:
+            dotgit = os.path.join(d, '.git')
+            if os.path.exists(dotgit):
+                metadir = dotgit
+                if os.path.isfile(dotgit):   # worktree/submodule: 'gitdir: ...'
+                    try:
+                        head = open(dotgit).read().strip()
+                        if head.startswith('gitdir:'):
+                            metadir = os.path.normpath(
+                                os.path.join(d, head[7:].strip()))
+                    except OSError:
+                        pass
+                return ('git', d, metadir)
+            if os.path.isdir(os.path.join(d, '.hg')):
+                return ('hg', d, os.path.join(d, '.hg'))
+            parent = os.path.dirname(d)
+            if parent == d:
+                return None
+            d = parent
+
+    def _meta_fp(self, kind, metadir):
+        if kind == 'git':
+            names = ('HEAD', 'index', 'packed-refs', 'logs/HEAD',
+                     'refs/heads', 'refs/remotes', 'refs/tags',
+                     'logs/refs/stash', 'FETCH_HEAD')
+        else:
+            names = ('dirstate', 'branch', 'bookmarks.current',
+                     'store/00changelog.i')
+        sig = [kind]
+        for n in names:
+            try:
+                sig.append(os.stat(os.path.join(metadir, n)).st_mtime_ns)
+            except OSError:
+                sig.append(0)
+        return tuple(sig)
+
+    def _worktree_mtime(self, root):
+        # Max mtime over every working-tree entry -- files and dirs, skipping
+        # .git/.hg and pruning nested repos (submodules/subrepos). File mtimes
+        # catch in-place content edits; dir mtimes catch add/remove/rename.
+        # Returns (max_mtime_ns, capped); capped=True means the tree exceeded
+        # VCS_ENTRY_CAP and we bailed (metadata-only fallback).
+        try:
+            m = os.stat(root).st_mtime_ns
+        except OSError:
+            return 0, False
+        stack = [root]
+        n = 0
+        while stack:
+            d = stack.pop()
+            try:
+                with os.scandir(d) as it:
+                    for e in it:
+                        if e.name in ('.git', '.hg'):
+                            continue
+                        n += 1
+                        if n > self.VCS_ENTRY_CAP:
+                            return m, True
+                        try:
+                            mt = e.stat(follow_symlinks=False).st_mtime_ns
+                            if mt > m:
+                                m = mt
+                        except OSError:
+                            pass
+                        # Recurse into real subdirs, but prune nested repos
+                        # (submodules/subrepos -- a subdir with its own .git/.hg).
+                        if e.is_dir(follow_symlinks=False) and \
+                                not self._is_repo_root(e.path):
+                            stack.append(e.path)
+            except OSError:
+                pass
+        return m, False
+
+    def _is_repo_root(self, path):
+        # A subdir that itself holds .git/.hg is a nested repo (submodule).
+        return os.path.exists(os.path.join(path, '.git')) or \
+               os.path.exists(os.path.join(path, '.hg'))
+
+    def run(self, cmd, cwd):
+        import subprocess
+        try:
+            p = subprocess.run(cmd, cwd=cwd, capture_output=True,
+                               text=True, timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return p.stdout if p.returncode == 0 else None
+
+    # Info schema (both VCSs fill the same dict; absent fields default to 0/None):
+    #   branch, sha (short), upstream, tag, op           -- identity / state text
+    #   staged, modified, untracked, conflicts           -- working-tree counts
+    #   ahead, behind, stash                             -- sync / stash counts
+
+    def git_info(self, root, metadir):
+        out = self.run(['git', '--no-optional-locks', 'status',
+                        '--porcelain=v2', '--branch'], root)
+        if out is None:
+            return None
+        branch = sha = upstream = None
+        ahead = behind = 0
+        staged = modified = untracked = conflicts = 0
+        for ln in out.splitlines():
+            if ln.startswith('# branch.head '):
+                branch = ln[14:]
+            elif ln.startswith('# branch.oid '):
+                sha = ln[13:]
+            elif ln.startswith('# branch.upstream '):
+                upstream = ln[18:]
+            elif ln.startswith('# branch.ab '):
+                for tok in ln.split()[2:]:
+                    if tok.startswith('+'):
+                        ahead = int(tok[1:])
+                    elif tok.startswith('-'):
+                        behind = int(tok[1:])
+            elif ln[:2] in ('1 ', '2 '):       # ordinary / renamed: 'X Y' staging
+                xy = ln.split(' ', 2)[1]
+                staged += xy[0] != '.'
+                modified += len(xy) > 1 and xy[1] != '.'
+            elif ln.startswith('u '):          # unmerged -> conflict
+                conflicts += 1
+            elif ln.startswith('? '):          # untracked
+                untracked += 1
+        short = sha[:7] if sha else None
+        if not branch or branch == '(detached)':
+            # Detached HEAD: name the line by the sha; don't also repeat it.
+            branch, short = (short or 'detached'), None
+        return {'branch': branch, 'sha': short, 'upstream': upstream,
+                'tag': self._git_describe(root), 'op': self._git_op(metadir),
+                'staged': staged, 'modified': modified,
+                'untracked': untracked, 'conflicts': conflicts,
+                'ahead': ahead, 'behind': behind,
+                'stash': self._count_lines(metadir, 'logs/refs/stash')}
+
+    def _git_describe(self, root):
+        # Nearest tag, reformatting 'v1.2.3-4-gabc1234' (4 commits past the tag)
+        # to 'v1.2.3+4'. Fails (-> None) when no tag is reachable.
+        out = self.run(['git', 'describe', '--tags'], root)
+        if not out:
+            return None
+        d = out.strip()
+        head, _, tail = d.rpartition('-g')      # '<tag>-<n>' , 'g' , '<sha>'
+        tag, _, n = head.rpartition('-')
+        if tail and n.isdigit():
+            return f'{tag}+{n}'
+        return d
+
+    def _git_op(self, metadir):
+        # In-progress operation from gitdir markers (cheap stat()s), with N/M
+        # progress for the sequencer operations that track it.
+        j = os.path.join
+        if os.path.isdir(j(metadir, 'rebase-merge')):
+            return 'REBASE' + self._progress(metadir, 'rebase-merge/msgnum',
+                                              'rebase-merge/end')
+        if os.path.isdir(j(metadir, 'rebase-apply')):
+            op = 'AM' if os.path.exists(j(metadir, 'rebase-apply', 'applying')) \
+                else 'REBASE'
+            return op + self._progress(metadir, 'rebase-apply/next',
+                                       'rebase-apply/last')
+        for marker, name in (('MERGE_HEAD', 'MERGE'),
+                             ('CHERRY_PICK_HEAD', 'CHERRY-PICK'),
+                             ('REVERT_HEAD', 'REVERT'), ('BISECT_LOG', 'BISECT')):
+            if os.path.exists(j(metadir, marker)):
+                return name
+        return None
+
+    def hg_info(self, root, metadir):
+        tmpl = self.run(['hg', 'log', '-r', '.', '-T', '{rev}\n{node|short}\n'
+                         '{activebookmark}\n{branch}\n{latesttag}\n'
+                         '{latesttagdistance}'], root)
+        if tmpl is None:
+            return None
+        rev, node, bookmark, branch, ltag, ldist = (tmpl.split('\n') + [''] * 6)[:6]
+        modified = untracked = 0
+        for ln in (self.run(['hg', 'status'], root) or '').splitlines():
+            if ln[:1] == '?':
+                untracked += 1
+            elif ln[:1] in 'MARC!':
+                modified += 1
+        tag = None
+        if ltag and ltag != 'null':
+            tag = ltag if ldist in ('', '0') else f'{ltag}+{ldist}'
+        return {'branch': bookmark or branch or 'default',
+                'sha': f'{rev}:{node}' if rev else (node or None),
+                'upstream': None, 'tag': tag, 'op': self._hg_op(metadir),
+                'staged': 0, 'modified': modified, 'untracked': untracked,
+                'conflicts': 0, 'ahead': 0, 'behind': 0,
+                'stash': self._count_files(os.path.join(metadir, 'shelved'),
+                                           '.patch')}
+
+    def _hg_op(self, metadir):
+        j = os.path.join
+        for marker, name in (('histedit-state', 'HISTEDIT'),
+                             ('rebasestate', 'REBASE'), ('graftstate', 'GRAFT'),
+                             ('bisect.state', 'BISECT'),
+                             ('unshelverebasestate', 'UNSHELVE')):
+            if os.path.exists(j(metadir, marker)):
+                return name
+        return 'MERGE' if os.path.isdir(j(metadir, 'merge')) else None
+
+    # -- small filesystem helpers (cheap, no subprocess) ---------------------
+
+    def _progress(self, metadir, cur_rel, tot_rel):
+        cur = self._read_int(os.path.join(metadir, cur_rel))
+        tot = self._read_int(os.path.join(metadir, tot_rel))
+        return f' {cur}/{tot}' if cur and tot else ''
+
+    def _read_int(self, path):
+        try:
+            return int(open(path).read().strip())
+        except (OSError, ValueError):
+            return None
+
+    def _count_lines(self, metadir, rel):
+        try:
+            with open(os.path.join(metadir, rel), 'rb') as f:
+                return sum(1 for _ in f)
+        except OSError:
+            return 0
+
+    def _count_files(self, d, suffix):
+        try:
+            return sum(e.name.endswith(suffix) for e in os.scandir(d))
+        except OSError:
+            return 0
+
+    # -- vcs line formatting --------------------------------------------------
+
+    def vcs_format(self, kind, info, width):
+        # Identity (label/branch/sha/tag/upstream) flush-left; state markers
+        # flush-right, justified across the line. Markers get first claim on the
+        # width; identity fits into what's left, shedding optional parts.
+        t = self.terminal()
+        label = 'git' if kind == 'git' else 'hg'
+        markers_p, markers_s = self._vcs_markers(t, info)
+        reserve = len(markers_p) + 3 if markers_p else 0
+        ident_p, ident_s = self._vcs_identity(t, label, info,
+                                              max(1, width - reserve))
+        groups = [(ident_p, ident_s)]
+        if markers_p:
+            groups.append((markers_p, markers_s))
+        return self._ellipsis_justify(groups, width, t)
+
+    def _ellipsis_justify(self, groups, width, t):
+        # Like _justify, but fill the slack with dim '…' instead of spaces,
+        # keeping one space between content and the fill: 'lhs ……… rhs' (and
+        # 'lhs ………' to the edge when there's no rhs). VCS line only.
+        dim = t.bright_black
+        plains = [g[0] for g in groups]
+        styles = [g[1] for g in groups]
+        if len(groups) == 1:
+            gap = width - len(plains[0]) - 1            # 1 space before the fill
+            if gap >= 1:
+                return styles[0] + ' ' + dim('…' * gap)
+            return styles[0] if len(plains[0]) <= width else plains[0][:max(0, width)]
+        total = sum(len(p) for p in plains)
+        gaps = len(groups) - 1
+        if total + 3 * gaps > width:                    # no room for ' … ' fills
+            return self._justify(groups, width)
+        slack = width - total - 2 * gaps                # columns left for dots
+        base, extra = divmod(slack, gaps)
+        out = styles[0]
+        for i in range(1, len(groups)):
+            n = base + (1 if i <= extra else 0)
+            out += ' ' + dim('…' * n) + ' ' + styles[i]
+        return out
+
+    def _vcs_identity(self, t, label, info, avail):
+        # 'label branch @sha (tag) →upstream'. Branch is mandatory; the optional
+        # parts are dropped (tag, then upstream, then sha) until it fits, and the
+        # branch itself is truncated only as a last resort.
+        dim = t.bright_black
+        opt = []   # (key, plain, styled) in display order
+        if info.get('sha'):
+            opt.append(('sha', f'@{info["sha"]}', dim('@') + t.yellow(info['sha'])))
+        if info.get('tag'):
+            opt.append(('tag', f'({info["tag"]})',
+                        dim('(') + t.green(info['tag']) + dim(')')))
+        if info.get('upstream'):
+            opt.append(('up', f'→{info["upstream"]}',
+                        dim('→') + t.blue(info['upstream'])))
+
+        def assemble(opt, branch):
+            ps = [label, branch] + [p for _, p, _ in opt]
+            ss = [dim(label), t.magenta(branch)] + [s for _, _, s in opt]
+            return ' '.join(ps), ' '.join(ss)
+
+        branch = info['branch']
+        for key in ('tag', 'up', 'sha'):
+            p, _ = assemble(opt, branch)
+            if len(p) <= avail:
+                break
+            opt = [o for o in opt if o[0] != key]
+        p, s = assemble(opt, branch)
+        if len(p) > avail:                       # still too long: trim branch
+            room = max(1, avail - (len(p) - len(branch)))
+            branch = branch[:room - 1] + '…' if room >= 2 else branch[:room]
+            p, s = assemble(opt, branch)
+        return p, s
+
+    def _vcs_markers(self, t, info):
+        # State, most-urgent first: in-progress op, conflicts, staged, modified,
+        # untracked, ahead/behind, stash. Each present only when non-zero.
+        pp, ss = [], []
+
+        def add(text, fn):
+            pp.append(text)
+            ss.append(fn(text))
+
+        if info.get('op'):
+            add(info['op'], t.bold_red)
+        if info.get('conflicts'):
+            add(f'✖{info["conflicts"]}', t.red)
+        if info.get('staged'):
+            add(f'+{info["staged"]}', t.green)
+        if info.get('modified'):
+            add(f'♺{info["modified"]}', t.yellow)
+        if info.get('untracked'):
+            add(f'?{info["untracked"]}', t.bright_black)
+        if info.get('ahead'):
+            add(f'↑{info["ahead"]}', t.green)
+        if info.get('behind'):
+            add(f'↓{info["behind"]}', t.red)
+        if info.get('stash'):
+            add(f'⚑{info["stash"]}', t.cyan)
+        return ' '.join(pp), ' '.join(ss)
+
+    # -- model / context line ------------------------------------------------
+
+    def model_line(self, event, width):
+        # Three bracketed groups, justified to fill the width:
+        # [model.id]   [api | wall | $cost | +added-removed]   [tokens | ctx%]
+        t = self.terminal()
+        cost = event.get('cost') or {}
+        ctx = event.get('context_window') or {}
+        model_id = (event.get('model') or {}).get('id', '?')
+        usd = cost.get('total_cost_usd') or 0
+        added = cost.get('total_lines_added') or 0
+        removed = cost.get('total_lines_removed') or 0
+        tokens = ctx.get('total_input_tokens') or 0
+        pct = self._ctx_pct(event)
+        dim = t.bright_black
+
+        def group(*segs):   # segs: (text, style_fn-or-None) -> (plain, styled)
+            p = ''.join(txt for txt, _ in segs)
+            s = ''.join((fn(txt) if fn else txt) for txt, fn in segs)
+            return (p, s)
+
+        g_model = group(('[', dim), (model_id, t.cyan), (']', dim))
+        g_stats = group(
+            ('[', dim),
+            (self.hms(cost.get('total_api_duration_ms')), t.magenta),
+            ('ᴬ // ', dim),
+            (self.hms(cost.get('total_duration_ms')), t.magenta),
+            ('ᵂ | ', dim),
+            (f'${usd:.2f}', t.green),
+            (' | ', dim),
+            (f'+{added}', t.cyan), (f'-{removed}', t.bold_red),
+            (']', dim))
+        g_ctx = group(
+            ('[', dim),
+            (self.human(tokens), None),
+            (' | ', dim),
+            (f'{pct:.1f}%', self._pct_color(t, pct)),
+            (']', dim))
+        return self._justify([g_model, g_stats, g_ctx], width)
+
+    def hms(self, ms, hwidth=2):
+        # hwidth: minimum digits for the hours field. The 7d reset window reaches
+        # 3-digit hours (~167h), so its callers pass 3 to keep the span fixed.
+        s = int((ms or 0) // 1000)
+        return f'{s // 3600:0{hwidth}d}:{s % 3600 // 60:02d}:{s % 60:02d}'
+
+    def human(self, n):
+        # Human-readable token count: 566731 -> '566k', 1500000 -> '1.5M'.
+        n = n or 0
+        if n >= 1_000_000:
+            return f'{n / 1e6:.1f}M'
+        if n >= 1000:
+            return f'{n // 1000}k'
+        return str(n)
+
+    def _pct_color(self, t, pct):
+        # First band in CTX_GRADIENT whose upper bound the pct falls under.
+        for bound, name in self.CTX_GRADIENT:
+            if pct < bound:
+                return getattr(t, name)
+        return getattr(t, self.CTX_GRADIENT[-1][1])
+
+    def _ctx_pct(self, event):
+        ctx = event.get('context_window') or {}
+        tokens = ctx.get('total_input_tokens') or 0
+        size = ctx.get('context_window_size') or 0
+        return (tokens / size * 100) if size else 0.0
+
+    # -- usage / message line ------------------------------------------------
+
+    # Full-width 5h/7d span: '[5h: NN% HH:MM:SS | 7d: NN% HHH:MM:SS]'. The pct
+    # is fixed at two cells (see _rl_window) and the 7d window can reach 3-digit
+    # hours (up to ~167h), so its time field is 9 wide:
+    #   1 + 16 + 3 + 17 + 1 = 38 columns. The unlimited-plan notice fills the
+    # same span so line 4 keeps its geometry across plans.
+    RATE_SPAN_WIDTH = 38
+
+    def usage_line(self, event, width):
+        # Status message flush-left, rate-limit span flush-right (justified).
+        # Message: 'compaction recommended' once context hits the redline.
+        # Rate span: [5h: % hh:mm:ss | 7d: % hh:mm:ss] for Pro/Max, else empty.
+        t = self.terminal()
+        dim = t.bright_black
+
+        rate_p, rate_s = '', ''
+        rl = event.get('rate_limits') or {}
+        if rl:
+            plain, styled = [], []
+
+            def seg(text, fn=None):
+                plain.append(text)
+                styled.append(fn(text) if fn else text)
+
+            seg('[', dim)
+            self._rl_window(seg, t, dim, '5h', rl.get('five_hour') or {})
+            seg(' | ', dim)
+            self._rl_window(seg, t, dim, '7d', rl.get('seven_day') or {}, hwidth=3)
+            seg(']', dim)
+            rate_p, rate_s = ''.join(plain), ''.join(styled)
+        else:
+            rate_p, rate_s = self._rl_unlimited(t, t.italic_bright_black)
+
+        msg_p, msg_s = '', ''
+        pct = self._ctx_pct(event)
+        if pct >= self.CTX_REDLINE:
+            msg_p = 'compaction recommended'
+            msg_s = self._pct_color(t, pct)(msg_p)
+
+        return self._justify([(msg_p, msg_s), (rate_p, rate_s)], width)
+
+    def _rl_window(self, seg, t, dim, label, w, hwidth=2):
+        seg(f'{label}: ', dim)
+        pct = w.get('used_percentage')
+        if pct is None:
+            seg('--', dim)
+            return
+        seg(f'{pct:2.0f}% ', self._rl_color(t, pct))   # pct fixed at two cells
+        seg(self._reset_hms(w.get('resets_at'), hwidth), dim)
+
+    def _rl_unlimited(self, t, dim):
+        # No rate_limits in the event -> unlimited plan. Center a notice across
+        # the exact span the 5h/7d block would occupy (RATE_SPAN_WIDTH) so the
+        # right-flushed layout doesn't shift between plans.
+        span = f"[{' unlimited plan - no resets '.center(self.RATE_SPAN_WIDTH - 2, '-')}]"
+        return span, dim(span)
+
+    def _rl_color(self, t, pct):
+        # Gentler than the context gradient -- usage windows aren't urgent low.
+        if pct < 75:
+            return t.green
+        if pct < 90:
+            return t.yellow
+        return t.red
+
+    def _reset_hms(self, resets_at, hwidth=2):
+        # Unix epoch seconds -> hh:mm:ss remaining until the window resets. The
+        # placeholder matches hwidth so the field stays fixed-width either way.
+        if not resets_at:
+            return '-' * hwidth + ':--:--'
+        return self.hms(max(0, int(resets_at - time.time())) * 1000, hwidth)
+
+    def adopt_env(self, event):
+        # Replace our environment with the client's so COLUMNS/LINES/TERM/etc.
+        # reflect this render rather than the daemon's stale startup env.
+        env = event.get('env')
+        if isinstance(env, dict):
+            os.environ.clear()
+            os.environ.update({str(k): str(v) for k, v in env.items()})
+
+    @staticmethod
+    def envint(name, default):
+        try:
+            return int(os.environ.get(name) or 0) or default
+        except (TypeError, ValueError):
+            return default
+
+    def serve(self, listener):
+        # Daemon (child) side. Detach from the controlling terminal so the
+        # short-lived statusline invocation can exit cleanly, then handle one
+        # request per connection for the life of the session.
+        os.setsid()
+        devnull = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(devnull, fd)
+
+        # Remember the version we launched as. If the script changes on disk,
+        # we retire (below) so the next invocation respawns us with new code.
+        born = os.stat(SCRIPT).st_mtime
+
+        while True:
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                continue
+            try:
+                with conn, conn.makefile('rwb') as f:
+                    line = f.readline()
+                    if not line:
+                        continue
+                    try:
+                        event = json.loads(line.decode('utf-8'))
+                    except (ValueError, UnicodeDecodeError):
+                        continue
+                    try:
+                        response = self.event(event)
+                    except Exception as exc:
+                        response = f'statusline error: {exc}'
+                    f.write((response or '').encode('utf-8'))
+                    f.flush()
+            except OSError:
+                pass
+
+            # We served this request with the already-loaded code; if the
+            # script has since changed, retire now (next render respawns us).
+            try:
+                if os.stat(SCRIPT).st_mtime != born:
+                    try:
+                        os.unlink(self.socket)
+                    except FileNotFoundError:
+                        pass
+                    os._exit(0)
+            except OSError:
+                pass
+
+    def ensure_daemon(self):
+        # Create the listening socket, then fork the daemon. Binding+listening
+        # happens before the fork so the parent's later connect() can never
+        # race ahead of the child reaching accept(). The child never returns;
+        # the parent drops the listening fd and carries on as a client.
+        os.makedirs(os.path.dirname(self.socket), exist_ok=True)
+        try:
+            os.unlink(self.socket)
+        except FileNotFoundError:
+            pass
+
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(self.socket)
+        listener.listen(16)
+
+        if os.fork() == 0:
+            try:
+                self.serve(listener)
+            finally:
+                os._exit(0)
+
+        listener.close()
+
+    def query(self, event):
+        # Client side. Send the event as a single newline-terminated line and
+        # read the daemon's response back to EOF.
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client.connect(self.socket)
+        with client, client.makefile('rwb') as f:
+            f.write(event.strip().encode('utf-8') + b'\n')
+            f.flush()
+            client.shutdown(socket.SHUT_WR)
+            return f.read().decode('utf-8', 'replace')
+
+    def __call__(self, raw):
+        # Hand the daemon our entire live environment. The daemon's own env is
+        # frozen at first spawn; the client's is refreshed every render (Claude
+        # Code updates COLUMNS/LINES, and the terminal can't be measured from
+        # inside the script), so the daemon renders against current values.
+        try:
+            event = json.loads(raw)
+        except (ValueError, TypeError):
+            event = {}
+        event['env'] = dict(os.environ)
+        payload = json.dumps(event)
+
+        # Bootstrap the daemon if its socket is missing, then query it. A
+        # leftover socket file from a dead daemon is removed and rebuilt.
+        for _ in range(2):
+            if not os.path.exists(self.socket):
+                self.ensure_daemon()
+            try:
+                return self.query(payload)
+            except (ConnectionRefusedError, FileNotFoundError):
+                try:
+                    os.unlink(self.socket)
+                except FileNotFoundError:
+                    pass
+        return ''
+
+agent = BackgroundAgent()
+sys.stdout.write(agent(sys.stdin.read()))
