@@ -23,6 +23,7 @@ class BackgroundAgent(object):
         self._vcs = {}            # repo root -> refresh entry; see vcs_line()
         self._vcs_pending = set()  # roots with a background refresh in flight
         self._vcs_lock = threading.Lock()
+        self._path_map = {}        # raw cwd -> display path; see _display_path()
 
     def debugsave(self, event):
         with open('/tmp/claude-statusline.json', 'w') as fp:
@@ -52,7 +53,7 @@ class BackgroundAgent(object):
             or event.get('cwd') or ''
         width = max(0, self.envint('COLUMNS', 80) - self.RESERVE)
         lines = [
-            self.line1(name, cwd, width),
+            self.line1(name, self._display_path(cwd), width),
             self.model_line(event, width),
             self.vcs_line(cwd, width),
             self.usage_line(event, width),
@@ -77,6 +78,45 @@ class BackgroundAgent(object):
         styled_path = (t.cyan(head + sep) if head or sep else '') + t.underline_bold_white(base)
         return self._justify([(name, t.bold_yellow(name)),
                               (fitted, styled_path)], width)
+
+    def _display_path(self, path):
+        # The path shown on line 1, with any $HOME-symlinked prefix collapsed to
+        # '~/<name>' (see _shorten_home_link). The substitution does real
+        # stat()/readlink work, so we memoize per raw cwd and only recompute
+        # when the project path in the event actually changes -- renders for an
+        # unchanged cwd just hit the map.
+        cache = self._path_map
+        if path not in cache:
+            cache[path] = self._shorten_home_link(path)
+        return cache[path]
+
+    def _shorten_home_link(self, path):
+        # Collapse the longest prefix of `path` that some symlink in $HOME
+        # points at. For each successive prefix we check whether ~/<basename>
+        # is a symlink resolving to that prefix; e.g. for
+        # /Volumes/dgc/Sync/repos/... we test ~/Volumes -> /Volumes,
+        # ~/dgc -> /Volumes/dgc, ~/Sync -> /Volumes/dgc/Sync, and the deepest
+        # hit wins. If ~/Sync links to /Volumes/dgc/Sync the path displays as
+        # '~/Sync/repos/...'. No match -> the path is returned unchanged.
+        home = os.environ.get('HOME') or ''
+        if not home or not path.startswith('/'):
+            return path
+        parts = path.split('/')              # ['', 'Volumes', 'dgc', 'Sync', ...]
+        best = None                          # (prefix, name) of the longest match
+        for i in range(2, len(parts) + 1):
+            prefix = '/'.join(parts[:i])     # '/Volumes', '/Volumes/dgc', ...
+            name = parts[i - 1]              # basename of this prefix
+            link = os.path.join(home, name)
+            try:
+                if os.path.islink(link) and \
+                        os.path.realpath(link) == os.path.realpath(prefix):
+                    best = (prefix, name)
+            except OSError:
+                pass
+        if not best:
+            return path
+        prefix, name = best
+        return '~/' + name + path[len(prefix):]
 
     def terminal(self):
         # blessed Terminal, lazily imported and cached by TERM. force_styling
