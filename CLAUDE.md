@@ -81,6 +81,19 @@ changed, deleting the socket so the next client respawns it. Consequences:
 - **`model_line`**: api/wall durations use `hms`; tokens via `human()`; context
   % colored via `CTX_GRADIENT` (downshifted so red starts at 65%, matching
   `CTX_REDLINE` which drives the "compaction recommended" message on line 4).
+- **`line1` path shortening** (`_display_path` / `_shorten_home_link`): the cwd
+  shown on line 1 collapses the longest prefix that a `$HOME` symlink points at
+  to `~/<name>`. It walks each successive prefix of the path and, for each,
+  checks whether `~/<basename-of-prefix>` is a **symlink** whose `realpath`
+  equals the prefix's `realpath` (both sides resolved, so intermediate symlinks
+  are handled); the **deepest** match wins. E.g. with `~/repos` →
+  `/Volumes/dgc/Sync/repos`, the path renders as `~/repos/…`. No match ⇒ path
+  shown verbatim. The `islink` guard means a *real* dir of the same name in
+  `$HOME` won't match. This does real `stat()`/`readlink` work, so it's
+  **memoized in `_path_map` keyed by the raw cwd** — recomputed only when the
+  event's cwd actually changes, never on a plain re-render. Only `line1` gets
+  the shortened path; `vcs_line` still receives the real cwd so `find_repo`
+  works. `$HOME` comes from the adopted client env (see `adopt_env`).
 
 ## Testing
 
