@@ -89,28 +89,32 @@ its dependencies (`psutil`, `blessed`) are declared inline and resolved by
 [`uv`](https://docs.astral.sh/uv/) via the shebang `#!/usr/bin/env -S uv run --script`.
 You need `uv` on your `PATH`; nothing else to install.
 
-1. Clone/keep this repo somewhere stable (the canonical checkout is
-   `~/repos/dgc/misc/claude-statusline`).
+1. Clone/keep this repo somewhere stable (for example: ~/repos/statusline).
 2. Point Claude Code at the script. In `~/.claude/settings.json`:
 
    ```json
    {
      "statusLine": {
        "type": "command",
-       "command": "~/.claude/bin/statusline"
+       "command": "~/repos/statusline/statusline"
      }
    }
    ```
 
-3. Symlink that path to the script in this repo (so edits land in version
-   control and the daemon picks them up automatically):
-
-   ```sh
-   ln -sf ~/repos/dgc/misc/claude-statusline/statusline ~/.claude/bin/statusline
-   ```
-
 That's it. The daemon respawns itself whenever the script changes, so a
 `git pull` here updates the live status line on the next render.
+
+### Alternatively, via `/statusline`
+
+You can also let Claude Code wire it up for you. From inside a session, run:
+
+```
+/statusline use ~/repos/statusline/statusline
+```
+
+This edits `~/.claude/settings.json` to the same `statusLine.command` shown
+above (substituting your actual path). Use whichever you prefer — the result is
+identical.
 
 ## Testing
 
