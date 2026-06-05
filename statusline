@@ -2,7 +2,6 @@
 # vim: ts=4 et
 # /// script
 # dependencies = [
-#     'psutil',
 #     'blessed',
 # ]
 # ///
@@ -13,7 +12,6 @@ import json
 import time
 import socket
 import threading
-import psutil
 
 home = os.environ['HOME']
 SCRIPT = os.path.realpath(__file__)
