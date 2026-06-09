@@ -24,6 +24,7 @@ class BackgroundAgent(object):
         self._vcs_pending = set()  # roots with a background refresh in flight
         self._vcs_lock = threading.Lock()
         self._path_map = {}        # raw cwd -> display path; see _display_path()
+        self.model = 'unknown'
 
     def debugsave(self, event):
         with open('/tmp/claude-statusline.json', 'w') as fp:
@@ -43,8 +44,32 @@ class BackgroundAgent(object):
     # Context-fill color by used %: (upper-bound, blessed style attr); first
     # band whose bound the pct is under wins. Downshifted from the default so
     # red ('redline') begins at 65 and white-on-red takes over at 75.
-    CTX_GRADIENT = [(5, 'cyan'), (10, 'green'), (15, 'yellow'),
-                    (20, 'bold_red'), (25, 'white_on_red')]
+    #
+    # This data structure allows a different gradient for each model, since
+    # each has different pricing and context parameters.
+    #
+    # See https://platform.claude.com/docs/en/about-claude/models/overview
+    CTX_GRADIENT = {
+        'claude-opus-4-8': [
+            # 1m tokens
+            (5, 'cyan'), (10, 'green'), (15, 'yellow'),
+            (20, 'bold_red'), (25, 'white_on_red'),
+        ],
+        'claude-sonnet-4-6': [
+            # 200k tokens
+            (5, 'cyan'), (20, 'green'), (35, 'yellow'),
+            (50, 'bold_red'), (65, 'white_on_red'),
+        ],
+        'claude-haiku-4-5-20251001': [
+            # 200k tokens
+            (5, 'cyan'), (20, 'green'), (35, 'yellow'),
+            (50, 'bold_red'), (65, 'white_on_red'),
+        ],
+        'default': [
+            (5, 'cyan'), (20, 'green'), (35, 'yellow'),
+            (50, 'bold_red'), (65, 'white_on_red'),
+        ],
+    }
     CTX_REDLINE = 20      # at/above this, line 4 shows 'compaction recommended'
 
     def event(self, event):
@@ -602,6 +627,7 @@ class BackgroundAgent(object):
         cost = event.get('cost') or {}
         ctx = event.get('context_window') or {}
         model_id = (event.get('model') or {}).get('id', '?')
+        self.model = model_id
         usd = cost.get('total_cost_usd') or 0
         added = cost.get('total_lines_added') or 0
         removed = cost.get('total_lines_removed') or 0
@@ -650,10 +676,11 @@ class BackgroundAgent(object):
 
     def _pct_color(self, t, pct):
         # First band in CTX_GRADIENT whose upper bound the pct falls under.
-        for bound, name in self.CTX_GRADIENT:
+        gradient = self.CTX_GRADIENT.get(self.model, self.CTX_GRADIENT['default'])
+        for bound, name in gradient:
             if pct < bound:
                 return getattr(t, name)
-        return getattr(t, self.CTX_GRADIENT[-1][1])
+        return getattr(t, gradient[-1][1])
 
     def _ctx_pct(self, event):
         ctx = event.get('context_window') or {}
