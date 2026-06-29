@@ -48,29 +48,42 @@ class BackgroundAgent(object):
     # This data structure allows a different gradient for each model, since
     # each has different pricing and context parameters.
     #
+    # At/above the redline, line 4 shows 'compaction recommended'
+    #
     # See https://platform.claude.com/docs/en/about-claude/models/overview
-    CTX_GRADIENT = {
-        'claude-opus-4-8': [
+    CTX_PROPS = {
+        'claude-opus-4-8': {
             # 1m tokens
-            (5, 'cyan'), (10, 'green'), (15, 'yellow'),
-            (20, 'bold_red'), (25, 'white_on_red'),
-        ],
-        'claude-sonnet-4-6': [
+            'gradient': [
+                (5, 'cyan'), (10, 'green'), (15, 'yellow'),
+                (20, 'bold_red'), (25, 'white_on_red'),
+            ],
+            'redline': 20,
+        },
+        'claude-sonnet-4-6': {
             # 200k tokens
-            (5, 'cyan'), (20, 'green'), (35, 'yellow'),
-            (50, 'bold_red'), (65, 'white_on_red'),
-        ],
-        'claude-haiku-4-5-20251001': [
+            'gradient': [
+                (5, 'cyan'), (20, 'green'), (35, 'yellow'),
+                (50, 'bold_red'), (65, 'white_on_red'),
+            ],
+            'redline': 50,
+        },
+        'claude-haiku-4-5-20251001': {
             # 200k tokens
-            (5, 'cyan'), (20, 'green'), (35, 'yellow'),
-            (50, 'bold_red'), (65, 'white_on_red'),
-        ],
-        'default': [
-            (5, 'cyan'), (20, 'green'), (35, 'yellow'),
-            (50, 'bold_red'), (65, 'white_on_red'),
-        ],
+            'gradient': [
+                (5, 'cyan'), (20, 'green'), (35, 'yellow'),
+                (50, 'bold_red'), (65, 'white_on_red'),
+            ],
+            'redline': 50,
+        },
+        'default': {
+            'gradient': [
+                (5, 'cyan'), (20, 'green'), (35, 'yellow'),
+                (50, 'bold_red'), (65, 'white_on_red'),
+            ],
+            'redline': 20,
+        },
     }
-    CTX_REDLINE = 20      # at/above this, line 4 shows 'compaction recommended'
 
     def event(self, event):
         # The client ships its live environment (COLUMNS/LINES/TERM/...) because
@@ -675,9 +688,9 @@ class BackgroundAgent(object):
         return str(n)
 
     def _pct_color(self, t, pct):
-        # First band in CTX_GRADIENT whose upper bound the pct falls under.
-        gradient = self.CTX_GRADIENT.get(self.model, self.CTX_GRADIENT['default'])
-        for bound, name in gradient:
+        # First band in CTX_PROPS gradient whose upper bound the pct falls under.
+        props = self.CTX_PROPS.get(self.model, self.CTX_PROPS['default'])
+        for bound, name in props['gradient']:
             if pct < bound:
                 return getattr(t, name)
         return getattr(t, gradient[-1][1])
@@ -724,7 +737,8 @@ class BackgroundAgent(object):
 
         msg_p, msg_s = '', ''
         pct = self._ctx_pct(event)
-        if pct >= self.CTX_REDLINE:
+        props = self.CTX_PROPS.get(self.model, self.CTX_PROPS['default'])
+        if pct >= props['redline']:
             msg_p = 'compaction recommended'
             msg_s = self._pct_color(t, pct)(msg_p)
 
